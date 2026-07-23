@@ -10,7 +10,7 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("TraceStudio")]
 [assembly: AssemblyProduct("OnXap")]
-[assembly: AssemblyCopyright("Copyright © Петров Дмитрий 2016 (Sellec)")]
+[assembly: AssemblyCopyright("Copyright © Петров Дмитрий 2026 (Sellec)")]
 [assembly: AssemblyTrademark("TraceStudio Web")]
 [assembly: AssemblyCulture("")]
 
@@ -32,5 +32,5 @@ using System.Runtime.InteropServices;
 // You can specify all the values or you can default the Build and Revision Numbers 
 // by using the '*' as shown below:
 // [assembly: AssemblyVersion("1.0.*")]
-[assembly: AssemblyVersion("2.6.79")]
-[assembly: AssemblyFileVersion("2.6.79")]
+[assembly: AssemblyVersion("2.6.80")]
+[assembly: AssemblyFileVersion("2.6.80")]

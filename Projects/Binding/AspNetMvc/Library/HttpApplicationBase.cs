@@ -251,7 +251,6 @@ namespace OnXap
                 }
             }
 
-            Core.Data.Helpers.QueryLogHelper.QueryLogEnabled = true;
             Context.Items["TimeRequestStart"] = DateTime.Now;
 
             HttpContext.Current.SetAppCore(_applicationCore);
@@ -351,9 +350,6 @@ namespace OnXap
             {
                 _applicationCore.GetUserContextManager().ClearCurrentUserContext();
             }
-
-            Core.Data.Helpers.QueryLogHelper.QueryLogEnabled = false;
-            Core.Data.Helpers.QueryLogHelper.ClearQueries();
         }
 
         internal void Application_PreSendRequestHeaders()

@@ -53,9 +53,7 @@ namespace OnXap.Core.Modules
 
             ViewData["Module"] = Module;
             ViewData["CurrentUserContext"] = AppCore.GetUserContextManager().GetCurrentUserContext();
-
             ViewData["ControllerThreadId"] = System.Threading.Thread.CurrentThread.ManagedThreadId;
-            ViewData["QueriesFromBeginRequest"] = Data.Helpers.QueryLogHelper.GetQueries().Count;
             ViewData["TimeViewSend"] = DateTime.Now;
         }
 

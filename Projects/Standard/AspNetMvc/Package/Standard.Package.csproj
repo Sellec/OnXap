@@ -11,10 +11,11 @@
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
     <PackageId>OnXap.Standard.AspNetMvc</PackageId>
     <Product>OnXap</Product>
-	  <Version>2.6.79</Version>
+	  <Version>2.6.80</Version>
 	  <PackageReleaseNotes>
 </PackageReleaseNotes>
 	  <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+	  <Copyright>Copyright © Петров Дмитрий 2026</Copyright>
   </PropertyGroup>
   <Import Project="..\..\..\Common\Common.props" />
   <ItemGroup>

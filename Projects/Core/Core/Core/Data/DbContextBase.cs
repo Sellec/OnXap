@@ -139,7 +139,6 @@ namespace OnXap.Core.Data
                         if (dapperTypeContainsKey != null && dapperTypeGet != null)
                         {
                             var dynamicParameters = new DynamicParameters(parameters);
-                            Helpers.QueryCounterExtensions.OnExecuting(queryObject, queryText, parameters);
                             var results = Database.GetDbConnection().Query(queryText, dynamicParameters, buffered: cacheInLocal, commandTimeout: Database.GetCommandTimeout());
 
                             return results.Select(res =>
@@ -168,10 +167,6 @@ namespace OnXap.Core.Data
             {
                 throw;
             }
-            finally
-            {
-                Helpers.QueryCounterExtensions.OnExecuted(queryObject);
-            }
         }
 
         /// <summary>
@@ -192,7 +187,6 @@ namespace OnXap.Core.Data
                 if (query != null)
                 {
                     var queryText = query.ToString();
-                    Helpers.QueryCounterExtensions.OnExecuting(queryObject, queryText, parameters);
                     var results = Database.GetDbConnection().Execute(queryText, parameters, commandTimeout: Database.GetCommandTimeout());
 
                     return results;
@@ -202,10 +196,6 @@ namespace OnXap.Core.Data
             catch (Exception)
             {
                 throw;
-            }
-            finally
-            {
-                Helpers.QueryCounterExtensions.OnExecuted(queryObject);
             }
         }
 
@@ -229,17 +219,12 @@ namespace OnXap.Core.Data
 
             try
             {
-                Helpers.QueryCounterExtensions.OnExecuting(queryObject, procedure_name, parameters);
                 var results = Database.GetDbConnection().Query<TEntity>(procedure_name, parameters, commandType: System.Data.CommandType.StoredProcedure, commandTimeout: Database.GetCommandTimeout());
                 return results;
             }
             catch (Exception)
             {
                 throw;
-            }
-            finally
-            {
-                Helpers.QueryCounterExtensions.OnExecuted(queryObject);
             }
         }
 
@@ -261,7 +246,6 @@ namespace OnXap.Core.Data
 
             try
             {
-                Helpers.QueryCounterExtensions.OnExecuting(queryObject, procedure_name, parameters);
                 using (var reader = Database.GetDbConnection().QueryMultiple(procedure_name, parameters, commandType: System.Data.CommandType.StoredProcedure, commandTimeout: Database.GetCommandTimeout()))
                 {
                     return new Tuple<IEnumerable<TEntity1>, IEnumerable<TEntity2>>(reader.Read<TEntity1>().ToList(), reader.Read<TEntity2>().ToList());
@@ -270,10 +254,6 @@ namespace OnXap.Core.Data
             catch (Exception)
             {
                 throw;
-            }
-            finally
-            {
-                Helpers.QueryCounterExtensions.OnExecuted(queryObject);
             }
         }
 
@@ -296,7 +276,6 @@ namespace OnXap.Core.Data
 
             try
             {
-                Helpers.QueryCounterExtensions.OnExecuting(queryObject, procedure_name, parameters);
                 using (var reader = Database.GetDbConnection().QueryMultiple(procedure_name, parameters, commandType: System.Data.CommandType.StoredProcedure, commandTimeout: Database.GetCommandTimeout()))
                 {
                     return new Tuple<IEnumerable<TEntity1>, IEnumerable<TEntity2>, IEnumerable<TEntity3>>(reader.Read<TEntity1>().ToList(), reader.Read<TEntity2>().ToList(), reader.Read<TEntity3>().ToList());
@@ -305,10 +284,6 @@ namespace OnXap.Core.Data
             catch (Exception)
             {
                 throw;
-            }
-            finally
-            {
-                Helpers.QueryCounterExtensions.OnExecuted(queryObject);
             }
         }
         #endregion
