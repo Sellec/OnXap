@@ -20,6 +20,19 @@ namespace OnXap.TaskSheduling
         private ConcurrentDictionary<string, TaskDescription> _taskList = new ConcurrentDictionary<string, TaskDescription>();
         private Types.ConcurrentFlagLocker<string> _executeFlags = new Types.ConcurrentFlagLocker<string>();
 
+        /// <summary>
+        /// Вызывается непосредственно перед выполнением тела задачи.
+        /// Возвращаемое значение не интерпретируется планировщиком и передается в <see cref="AfterExecute"/>.
+        /// </summary>
+        public Func<TaskDescription, object> BeforeExecute { get; set; }
+
+        /// <summary>
+        /// Вызывается после выполнения тела задачи.
+        /// Получает состояние, возвращенное <see cref="BeforeExecute"/>, результат выполнения и исключение задачи.
+        /// Не вызывается для задач, которые фактически не запускались (<see cref="TaskExecuted.Disabled"/> и <see cref="TaskExecuted.ParallelPrevented"/>).
+        /// </summary>
+        public Action<TaskDescription, object, TaskExecuted, Exception> AfterExecute { get; set; }
+
         private Timer _jobsTimer = null;
         private object _jobsSyncRoot = new object();
         private List<JobInternal> _jobsList = new List<JobInternal>();
@@ -485,6 +498,9 @@ namespace OnXap.TaskSheduling
             if (!_executeFlags.TryLock(taskDescription.UniqueKey) && taskDescription.TaskOptions.HasFlag(TaskOptions.PreventParallelExecution))
                 return TaskExecuted.ParallelPrevented;
 
+            object executionState = null;
+            bool executionStarted = false;
+
             try
             {
                 var idItemType = Core.Items.ItemTypeFactory.GetItemType<Db.Task>().IdItemType;
@@ -495,9 +511,14 @@ namespace OnXap.TaskSheduling
                 if (!(taskDescription.JournalOptions != null && taskDescription.JournalOptions.LimitByLastNDays.HasValue && taskDescription.JournalOptions.LimitByLastNDays <= 0))
                     this.RegisterEventForItem(itemKey, Journaling.EventType.Info, "Запуск", $"Запуск задачи '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}').");
 
+                executionState = InvokeBeforeExecute(taskDescription);
+                executionStarted = true;
                 var timeStart = DateTime.Now;
 
                 taskDescription.ExecutionLambda.Compile().Invoke(taskDescription);
+
+                InvokeAfterExecute(taskDescription, executionState, TaskExecuted.Executed, null);
+                executionStarted = false;
 
                 if (!(taskDescription.JournalOptions != null && taskDescription.JournalOptions.LimitByLastNDays.HasValue && taskDescription.JournalOptions.LimitByLastNDays <= 0))
                     this.RegisterEventForItem(itemKey, Journaling.EventType.Info, "Завершение", $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}') выполнена за {Math.Round((DateTime.Now - timeStart).TotalSeconds, 3)} сек.");
@@ -506,6 +527,9 @@ namespace OnXap.TaskSheduling
             }
             catch (Exception ex)
             {
+                if (executionStarted)
+                    InvokeAfterExecute(taskDescription, executionState, TaskExecuted.Faulted, ex);
+
                 if (!(taskDescription.JournalOptions != null && taskDescription.JournalOptions.LimitByLastNDays.HasValue && taskDescription.JournalOptions.LimitByLastNDays <= 0))
                     this.RegisterEvent(Journaling.EventType.Info, "Ошибка выполнения", $"Неожиданная ошибка выполнения задачи '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}').", ex);
                 return TaskExecuted.Faulted;
@@ -513,6 +537,51 @@ namespace OnXap.TaskSheduling
             finally
             {
                 _executeFlags.ReleaseLock(taskDescription.UniqueKey);
+            }
+        }
+
+        private object InvokeBeforeExecute(TaskDescription taskDescription)
+        {
+            try
+            {
+                return BeforeExecute?.Invoke(taskDescription);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    this.RegisterEvent(
+                        Journaling.EventType.Error,
+                        "Ошибка BeforeExecute задачи",
+                        $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}').",
+                        ex);
+                }
+                catch
+                {
+                }
+                return null;
+            }
+        }
+
+        private void InvokeAfterExecute(TaskDescription taskDescription, object state, TaskExecuted result, Exception exception)
+        {
+            try
+            {
+                AfterExecute?.Invoke(taskDescription, state, result, exception);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    this.RegisterEvent(
+                        Journaling.EventType.Error,
+                        "Ошибка AfterExecute задачи",
+                        $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}').",
+                        ex);
+                }
+                catch
+                {
+                }
             }
         }
 
