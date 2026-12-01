@@ -188,7 +188,7 @@ namespace OnXap.Messaging
                     db.SaveChanges();
 
                     var taskOutcomingMessages = _taskOutcomingMessages;
-                    if (taskOutcomingMessages != null) AppCore.Get<TaskSchedulingManager>()?.ExecuteTask(taskOutcomingMessages);
+                    if (taskOutcomingMessages != null) AppCore.Get<TaskSchedulingManager>()?.ExecuteTaskAutomatically(taskOutcomingMessages);
 
                     messageInfo = new MessageInfo<TMessage>(new IntermediateStateMessage<TMessage>(message, mess));
                     return true;

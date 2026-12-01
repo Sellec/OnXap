@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.ObjectModel;
 using System.Linq.Expressions;
+using System.Threading;
 
 namespace OnXap.TaskSheduling
 {
@@ -58,6 +59,11 @@ namespace OnXap.TaskSheduling
         /// При запуске для выполнения передает в качестве аргумента описание выполняемой задачи.
         /// </remarks>
         public Expression<Action<TaskDescription>> ExecutionLambda { get; internal set; }
+
+        /// <summary>
+        /// Токен кооперативной отмены при остановке ядра или планировщика.
+        /// </summary>
+        public CancellationToken CancellationToken { get; internal set; }
 
         /// <summary>
         /// Список правил запуска задачи, присвоенных при регистрации.

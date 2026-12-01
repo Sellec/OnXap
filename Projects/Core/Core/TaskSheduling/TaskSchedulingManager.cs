@@ -1,11 +1,11 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using NCrontab;
+using OnUtils;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
-using System.Linq.Expressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -14,11 +14,27 @@ namespace OnXap.TaskSheduling
     /// <summary>
     /// Позволяет управлять задачами.
     /// </summary>
-    public class TaskSchedulingManager : Core.CoreComponentBase, Core.IComponentSingleton
+    public class TaskSchedulingManager : Core.CoreComponentBase, Core.IComponentSingleton, OnUtils.Architecture.AppCore.Listeners.IAppCoreStopListener
     {
-        private static TaskSchedulingManager _this;
+        private static readonly string _executionInstanceInfo = GetExecutionInstanceInfo();
+
+        /// <summary>
+        /// Идентификаторы экземпляра приложения и текущего управляемого потока для диагностики выполнения задач.
+        /// </summary>
+        public static string ExecutionContextInfo => $"{_executionInstanceInfo}; ThreadID={Thread.CurrentThread.ManagedThreadId}";
+
+        private static string GetExecutionInstanceInfo()
+        {
+            using (var process = System.Diagnostics.Process.GetCurrentProcess())
+                return $"Host={Environment.MachineName}; PID={process.Id}; AppDomain={AppDomain.CurrentDomain.Id}; Instance={Guid.NewGuid():N}";
+        }
         private ConcurrentDictionary<string, TaskDescription> _taskList = new ConcurrentDictionary<string, TaskDescription>();
-        private Types.ConcurrentFlagLocker<string> _executeFlags = new Types.ConcurrentFlagLocker<string>();
+        private readonly object _executionSyncRoot = new object();
+        private readonly Dictionary<string, int> _executions = new Dictionary<string, int>();
+        private int _activeExecutions;
+        private volatile bool _shutdownStarted;
+        private CancellationTokenSource _schedulerCancellation;
+        private Thread _dispatcherThread;
 
         /// <summary>
         /// Вызывается непосредственно перед выполнением тела задачи.
@@ -29,14 +45,21 @@ namespace OnXap.TaskSheduling
         /// <summary>
         /// Вызывается после выполнения тела задачи.
         /// Получает состояние, возвращенное <see cref="BeforeExecute"/>, результат выполнения и исключение задачи.
-        /// Не вызывается для задач, которые фактически не запускались (<see cref="TaskExecuted.Disabled"/> и <see cref="TaskExecuted.ParallelPrevented"/>).
+        /// Не вызывается для задач, которые фактически не запускались (например, <see cref="TaskExecuted.Disabled"/> и <see cref="TaskExecuted.ParallelPrevented"/>).
         /// </summary>
         public Action<TaskDescription, object, TaskExecuted, Exception> AfterExecute { get; set; }
 
-        private Timer _jobsTimer = null;
+        /// <summary>
+        /// Вызывается перед автоматическим запуском задачи, в том числе при запуске вне расписания.
+        /// Позволяет отменить запуск задачи в текущем экземпляре приложения без изменения настроек задачи.
+        /// Не вызывается при явном запуске через <see cref="ExecuteTask(TaskDescription)"/>.
+        /// Подписку можно установить до запуска ядра приложения.
+        /// </summary>
+        public static event EventHandler<TaskAutomaticExecutionEventArgs> BeforeAutomaticExecute;
+
         private object _jobsSyncRoot = new object();
         private List<JobInternal> _jobsList = new List<JobInternal>();
-        private List<Action> _delayedTaskRegistration = new List<Action>();
+        private Dictionary<string, Action> _delayedTaskRegistration = new Dictionary<string, Action>();
 
         #region Управление задачами.
         /// <summary>
@@ -128,6 +151,7 @@ namespace OnXap.TaskSheduling
                 taskDescription.Name = taskRequest.Name;
                 taskDescription.Description = taskRequest.Description;
                 taskDescription.ExecutionLambda = taskRequest.ExecutionLambda;
+                taskDescription.CancellationToken = _schedulerCancellation.Token;
                 taskDescription.IsConfirmed = true;
                 taskDescription.UniqueKey = taskRequest.UniqueKey;
                 taskDescription.IsEnabled = taskDb.IsEnabled ?? taskRequest.IsEnabled;
@@ -217,17 +241,18 @@ namespace OnXap.TaskSheduling
                     lock (_jobsSyncRoot)
                     {
                         _jobsList.RemoveAll(x => x.JobName == uniqueKey);
+                        _delayedTaskRegistration?.Remove(uniqueKey);
                     }
                     continue;
                 }
 
                 if (schedule is TaskCronSchedule taskCronSchedule)
                 {
-                    SetTask(uniqueKey, taskCronSchedule.CronExpression, () => ExecuteTaskStatic(taskDescription.UniqueKey, scheduleUniqueKey));
+                    SetTask(uniqueKey, taskCronSchedule.CronExpression, () => ExecuteTask(taskDescription.UniqueKey, scheduleUniqueKey));
                 }
                 else if (schedule is TaskFixedTimeSchedule taskFixedTimeSchedule)
                 {
-                    SetTask(uniqueKey, taskFixedTimeSchedule.DateTime, () => ExecuteTaskStatic(taskDescription.UniqueKey, scheduleUniqueKey));
+                    SetTask(uniqueKey, taskFixedTimeSchedule.DateTime, () => ExecuteTask(taskDescription.UniqueKey, scheduleUniqueKey));
                 }
             }
             foreach (var schedule in taskDescription.Schedules)
@@ -237,11 +262,11 @@ namespace OnXap.TaskSheduling
 
                 if (schedule is TaskCronSchedule taskCronSchedule)
                 {
-                    SetTask(uniqueKey, taskCronSchedule.CronExpression, () => ExecuteTaskStatic(taskDescription.UniqueKey, scheduleUniqueKey));
+                    SetTask(uniqueKey, taskCronSchedule.CronExpression, () => ExecuteTask(taskDescription.UniqueKey, scheduleUniqueKey));
                 }
                 else if (schedule is TaskFixedTimeSchedule taskFixedTimeSchedule)
                 {
-                    SetTask(uniqueKey, taskFixedTimeSchedule.DateTime, () => ExecuteTaskStatic(taskDescription.UniqueKey, scheduleUniqueKey));
+                    SetTask(uniqueKey, taskFixedTimeSchedule.DateTime, () => ExecuteTask(taskDescription.UniqueKey, scheduleUniqueKey));
                 }
             }
         }
@@ -345,6 +370,7 @@ namespace OnXap.TaskSheduling
         /// </summary>
         protected sealed override void OnStarting()
         {
+            _schedulerCancellation = CancellationTokenSource.CreateLinkedTokenSource(AppCore.StoppingToken, CancellationToken.None);
             this.RegisterJournal("Журнал планировщика задач");
         }
 
@@ -352,53 +378,143 @@ namespace OnXap.TaskSheduling
         /// </summary>
         protected sealed override void OnStarted()
         {
-            _this = this;
-            _jobsTimer = new Timer(new TimerCallback(state => CheckTasks()), null, TimeSpan.Zero, TimeSpan.FromSeconds(5));
+            _dispatcherThread = new Thread(DispatchTasks)
+            {
+                IsBackground = true,
+                Name = "OnXap.TaskScheduler",
+                Priority = ThreadPriority.Normal
+            };
+            _dispatcherThread.Start();
+        }
+
+        private void DispatchTasks()
+        {
+            var cancellationToken = _schedulerCancellation.Token;
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                Debug.WriteLine($"{typeof(TaskSchedulingManager).FullName}.{nameof(DispatchTasks)}: Планировщик запущен. [{ExecutionContextInfo}; DomainName={AppDomain.CurrentDomain.FriendlyName}]");
+                while (!cancellationToken.IsCancellationRequested)
+                {
+                    var timeStart = stopwatch.Elapsed;
+                    try
+                    {
+                        CheckTasks();
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine($"{typeof(TaskSchedulingManager).FullName}.{nameof(CheckTasks)}: {ex}. [{ExecutionContextInfo}]");
+                    }
+
+                    // Учитываем время диспетчеризации; пропущенные тики не накапливаются.
+                    var waitTime = TimeSpan.FromSeconds(5) - (stopwatch.Elapsed - timeStart);
+                    if (waitTime > TimeSpan.Zero && cancellationToken.WaitHandle.WaitOne(waitTime)) break;
+                }
+            }
+            finally
+            {
+                Debug.WriteLine($"{typeof(TaskSchedulingManager).FullName}.{nameof(DispatchTasks)}: Диспетчеризация задач остановлена. [{ExecutionContextInfo}; DomainName={AppDomain.CurrentDomain.FriendlyName}]");
+            }
+        }
+
+        void OnUtils.Architecture.AppCore.Listeners.IAppCoreStopListener.OnAppCoreStopping()
+        {
+            StopScheduler();
+        }
+
+        private void StopScheduler()
+        {
+            lock (_executionSyncRoot)
+            {
+                if (_shutdownStarted) return;
+                _shutdownStarted = true;
+            }
+
+            var timeout = TimeSpan.FromSeconds(30);
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                _schedulerCancellation?.Cancel();
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"{typeof(TaskSchedulingManager).FullName}.{nameof(StopScheduler)}: ошибка отмены: {ex}. [{ExecutionContextInfo}]");
+            }
+
+            var dispatcherThread = _dispatcherThread;
+            if (dispatcherThread != null && dispatcherThread != Thread.CurrentThread)
+            {
+                var remaining = timeout - stopwatch.Elapsed;
+                if (!dispatcherThread.Join(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero))
+                    Debug.WriteLine($"{typeof(TaskSchedulingManager).FullName}.{nameof(StopScheduler)}: истекло время ожидания диспетчера. [{ExecutionContextInfo}]");
+            }
+
+            int activeExecutions;
+            lock (_executionSyncRoot)
+            {
+                while (_activeExecutions > 0)
+                {
+                    var remaining = timeout - stopwatch.Elapsed;
+                    if (remaining <= TimeSpan.Zero || !Monitor.Wait(_executionSyncRoot, remaining)) break;
+                }
+                activeExecutions = _activeExecutions;
+            }
+            if (activeExecutions > 0)
+                Debug.WriteLine($"{typeof(TaskSchedulingManager).FullName}.{nameof(StopScheduler)}: истекло время ожидания задач, продолжают выполняться {activeExecutions}. [{ExecutionContextInfo}]");
         }
 
         /// <summary>
         /// </summary>
         protected sealed override void OnStop()
         {
-            if (_this == this) _this = null;
+            StopScheduler();
 
-            lock (_jobsSyncRoot)
+            if (Monitor.TryEnter(_jobsSyncRoot))
             {
-                try { _jobsList.Clear(); }
-                catch { }
-
-                try
-                {
-                    var timer = _jobsTimer;
-                    _jobsTimer = null;
-                    timer?.Change(Timeout.Infinite, Timeout.Infinite);
-                }
-                catch { }
+                try { _jobsList.Clear(); _delayedTaskRegistration?.Clear(); }
+                finally { Monitor.Exit(_jobsSyncRoot); }
             }
+        }
+
+        private bool CanStartTasks()
+        {
+            return !_shutdownStarted && !_schedulerCancellation.IsCancellationRequested && AppCore.GetState() == OnUtils.Architecture.AppCore.CoreComponentState.Started;
         }
 
         private void CheckTasks()
         {
+            List<JobInternal> jobsListSnapshot;
             lock (_jobsSyncRoot)
             {
-                if (AppCore.GetState() != OnUtils.Architecture.AppCore.CoreComponentState.Started) return;
+                if (!CanStartTasks()) return;
 
                 var list = _delayedTaskRegistration;
                 _delayedTaskRegistration = null;
-                list?.ForEach(x => x());
+                list?.Values.ForEach(x => x());
 
                 var offset = AppCore.Get<Modules.CoreModule.CoreModule>().ApplicationTimeZoneInfo.BaseUtcOffset;
                 var appTime = DateTime.UtcNow.Add(offset);
 
-                var jobsListSnapshot = _jobsList.Where(job => job.ClosestOccurrence <= appTime).ToList();
+                jobsListSnapshot = _jobsList.Where(job => job.ClosestOccurrence <= appTime).ToList();
                 _jobsList.RemoveAll(job => job.CronSchedule == null && job.ClosestOccurrence <= appTime);
-                _jobsList.Where(job => job.CronSchedule != null).ForEach(job => job.ClosestOccurrence = job.CronSchedule.GetNextOccurrence(appTime));
+                jobsListSnapshot.Where(job => job.CronSchedule != null).ForEach(job => job.ClosestOccurrence = job.CronSchedule.GetNextOccurrence(appTime));
+            }
 
-                jobsListSnapshot.ForEach(job => Task.Factory.StartNew(() => job.ExecutionDelegate()));
+            foreach (var job in jobsListSnapshot)
+            {
+                if (!CanStartTasks()) break;
+                try
+                {
+                    job.ExecutionDelegate();
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"{typeof(TaskSchedulingManager).FullName}.{nameof(CheckTasks)}: ошибка диспетчеризации '{job.JobName}': {ex}. [{ExecutionContextInfo}]");
+                }
             }
         }
 
-        void SetTask(string name, string cronExpression, Expression<Action> taskDelegate)
+        void SetTask(string name, string cronExpression, Action taskDelegate)
         {
             lock (_jobsSyncRoot)
             {
@@ -406,18 +522,17 @@ namespace OnXap.TaskSheduling
                     _jobsList.RemoveAll(x => x.JobName == name);
 
                 var schedule = CrontabSchedule.Parse(cronExpression);
-                var executionDelegate = taskDelegate.Compile();
                 var baseTime = DateTime.UtcNow;
 
                 if (_delayedTaskRegistration != null)
                 {
-                    _delayedTaskRegistration.Add(() => _jobsList.Add(new JobInternal()
+                    _delayedTaskRegistration[name] = () => _jobsList.Add(new JobInternal()
                     {
                         CronSchedule = schedule,
                         JobName = name,
-                        ExecutionDelegate = executionDelegate,
+                        ExecutionDelegate = taskDelegate,
                         ClosestOccurrence = schedule.GetNextOccurrence(baseTime.Add(AppCore.Get<Modules.CoreModule.CoreModule>().ApplicationTimeZoneInfo.BaseUtcOffset))
-                    }));
+                    });
                 }
                 else
                 {
@@ -425,33 +540,32 @@ namespace OnXap.TaskSheduling
                     {
                         CronSchedule = schedule,
                         JobName = name,
-                        ExecutionDelegate = executionDelegate,
+                        ExecutionDelegate = taskDelegate,
                         ClosestOccurrence = schedule.GetNextOccurrence(baseTime.Add(AppCore.Get<Modules.CoreModule.CoreModule>().ApplicationTimeZoneInfo.BaseUtcOffset))
                     });
                 }
             }
         }
 
-        void SetTask(string name, DateTimeOffset startTime, Expression<Action> taskDelegate)
+        void SetTask(string name, DateTimeOffset startTime, Action taskDelegate)
         {
             lock (_jobsSyncRoot)
             {
                 if (_jobsList.Any(x => x.JobName == name))
                     _jobsList.RemoveAll(x => x.JobName == name);
 
+                _delayedTaskRegistration?.Remove(name);
                 if (startTime < DateTimeOffset.Now) return;
-
-                var executionDelegate = taskDelegate.Compile();
 
                 if (_delayedTaskRegistration != null)
                 {
-                    _delayedTaskRegistration.Add(() => _jobsList.Add(new JobInternal()
+                    _delayedTaskRegistration[name] = () => _jobsList.Add(new JobInternal()
                     {
                         CronSchedule = null,
                         JobName = name,
-                        ExecutionDelegate = executionDelegate,
+                        ExecutionDelegate = taskDelegate,
                         ClosestOccurrence = startTime.UtcDateTime.Add(AppCore.Get<Modules.CoreModule.CoreModule>().ApplicationTimeZoneInfo.BaseUtcOffset)
-                    }));
+                    });
                 }
                 else
                 {
@@ -459,7 +573,7 @@ namespace OnXap.TaskSheduling
                     {
                         CronSchedule = null,
                         JobName = name,
-                        ExecutionDelegate = executionDelegate,
+                        ExecutionDelegate = taskDelegate,
                         ClosestOccurrence = startTime.UtcDateTime.Add(AppCore.Get<Modules.CoreModule.CoreModule>().ApplicationTimeZoneInfo.BaseUtcOffset)
                     });
                 }
@@ -468,62 +582,140 @@ namespace OnXap.TaskSheduling
 
         private void ExecuteTask(string taskUniqueKey, string scheduleUniqueKey)
         {
+            if (!CanStartTasks()) return;
+
             if (!_taskList.TryGetValue(taskUniqueKey, out var taskDescription))
             {
-                this.RegisterEvent(Journaling.EventType.Error, "Ошибка запуска", $"Задача не найдена. Ключ задачи - '{taskUniqueKey}'.");
+                this.RegisterEvent(Journaling.EventType.Error, "Ошибка запуска", $"Задача не найдена. Ключ задачи - '{taskUniqueKey}'. [{ExecutionContextInfo}]");
                 return;
             }
 
-            var schedule = taskDescription.Schedules.Where(x => x.GetUniqueKey() == scheduleUniqueKey).FirstOrDefault();
-            if (schedule == null)
-            {
-                schedule = taskDescription.ManualSchedules.Where(x => x.GetUniqueKey() == scheduleUniqueKey).FirstOrDefault();
-                if (schedule == null)
-                {
-                    // 
-                    return;
-                }
-            }
-            if (!schedule.IsEnabled)
-            {
-                //
-                return;
-            }
+            if (!IsScheduleEnabled(taskDescription, scheduleUniqueKey)) return;
 
-            ExecuteTaskInternal(taskDescription);
+            QueueTask(taskDescription, true, scheduleUniqueKey);
         }
 
-        private TaskExecuted ExecuteTaskInternal(TaskDescription taskDescription)
+        private bool IsScheduleEnabled(TaskDescription taskDescription, string scheduleUniqueKey)
         {
-            if (!_executeFlags.TryLock(taskDescription.UniqueKey) && taskDescription.TaskOptions.HasFlag(TaskOptions.PreventParallelExecution))
-                return TaskExecuted.ParallelPrevented;
+            var schedule = taskDescription.Schedules.Where(x => x.GetUniqueKey() == scheduleUniqueKey).FirstOrDefault();
+            if (schedule == null)
+                schedule = taskDescription.ManualSchedules.Where(x => x.GetUniqueKey() == scheduleUniqueKey).FirstOrDefault();
+            return schedule != null && schedule.IsEnabled;
+        }
 
+        private Task<TaskExecuted> QueueTask(TaskDescription taskDescription, bool isAutomatic, string scheduleUniqueKey = null)
+        {
+            lock (_executionSyncRoot)
+            {
+                if (!CanStartTasks()) return Task.FromResult(_schedulerCancellation.IsCancellationRequested || _shutdownStarted ? TaskExecuted.Canceled : TaskExecuted.Disabled);
+                if (!taskDescription.IsEnabled) return Task.FromResult(TaskExecuted.Disabled);
+
+                _executions.TryGetValue(taskDescription.UniqueKey, out var executionCount);
+                if (executionCount > 0 && taskDescription.TaskOptions.HasFlag(TaskOptions.PreventParallelExecution))
+                    return Task.FromResult(TaskExecuted.ParallelPrevented);
+
+                _executions[taskDescription.UniqueKey] = executionCount + 1;
+            }
+
+            bool queued = false;
+            try
+            {
+                if (isAutomatic && !CanExecuteAutomatically(taskDescription)) return Task.FromResult(TaskExecuted.Disabled);
+                if (!CanStartTasks()) return Task.FromResult(TaskExecuted.Canceled);
+
+                var queueTime = System.Diagnostics.Stopwatch.GetTimestamp();
+                // Отмена проверяется внутри делегата, чтобы finally освободил блокировку даже при остановке ядра.
+                var task = Task.Factory.StartNew(() => ExecuteQueuedTask(taskDescription, isAutomatic, queueTime, scheduleUniqueKey), CancellationToken.None, TaskCreationOptions.None, TaskScheduler.Default);
+                queued = true;
+                return task;
+            }
+            finally
+            {
+                if (!queued) ReleaseExecution(taskDescription.UniqueKey, false);
+            }
+        }
+
+        private TaskExecuted ExecuteQueuedTask(TaskDescription taskDescription, bool isAutomatic, long queueTime, string scheduleUniqueKey)
+        {
+            bool active = false;
+            try
+            {
+                lock (_executionSyncRoot)
+                {
+                    if (!CanStartTasks()) return TaskExecuted.Canceled;
+                    if (!taskDescription.IsEnabled) return TaskExecuted.Disabled;
+                    if (scheduleUniqueKey != null && !IsScheduleEnabled(taskDescription, scheduleUniqueKey)) return TaskExecuted.Disabled;
+                    _activeExecutions++;
+                    active = true;
+                }
+                return ExecuteTaskInternal(taskDescription, isAutomatic, queueTime);
+            }
+            finally
+            {
+                ReleaseExecution(taskDescription.UniqueKey, active);
+            }
+        }
+
+        private void ReleaseExecution(string taskUniqueKey, bool active)
+        {
+            lock (_executionSyncRoot)
+            {
+                if (_executions[taskUniqueKey] == 1)
+                    _executions.Remove(taskUniqueKey);
+                else
+                    _executions[taskUniqueKey]--;
+
+                if (active)
+                {
+                    _activeExecutions--;
+                    if (_activeExecutions == 0) Monitor.PulseAll(_executionSyncRoot);
+                }
+            }
+        }
+
+        private TaskExecuted ExecuteTaskInternal(TaskDescription taskDescription, bool isAutomatic, long queueTime)
+        {
+            var cancellationToken = taskDescription.CancellationToken;
+            var queueDelay = (System.Diagnostics.Stopwatch.GetTimestamp() - queueTime) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            var executionContextInfo = $"{ExecutionContextInfo}; Source={(isAutomatic ? "Auto" : "Manual")}; QueueDelayMs={Math.Round(queueDelay, 3)}";
             object executionState = null;
             bool executionStarted = false;
 
             try
             {
+                if (cancellationToken.IsCancellationRequested) return TaskExecuted.Canceled;
+
                 var idItemType = Core.Items.ItemTypeFactory.GetItemType<Db.Task>().IdItemType;
                 var itemKey = new Core.Items.ItemKey(idItemType, taskDescription.Id);
-                if (!taskDescription.IsEnabled)
-                    return TaskExecuted.Disabled;
+                if (cancellationToken.IsCancellationRequested) return TaskExecuted.Canceled;
+                if (!taskDescription.IsEnabled) return TaskExecuted.Disabled;
 
                 if (!(taskDescription.JournalOptions != null && taskDescription.JournalOptions.LimitByLastNDays.HasValue && taskDescription.JournalOptions.LimitByLastNDays <= 0))
-                    this.RegisterEventForItem(itemKey, Journaling.EventType.Info, "Запуск", $"Запуск задачи '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}').");
+                    this.RegisterEventForItem(itemKey, Journaling.EventType.Info, "Запуск", $"Запуск задачи '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}'). [{executionContextInfo}]");
 
                 executionState = InvokeBeforeExecute(taskDescription);
                 executionStarted = true;
                 var timeStart = DateTime.Now;
 
+                cancellationToken.ThrowIfCancellationRequested();
                 taskDescription.ExecutionLambda.Compile().Invoke(taskDescription);
 
                 InvokeAfterExecute(taskDescription, executionState, TaskExecuted.Executed, null);
                 executionStarted = false;
 
                 if (!(taskDescription.JournalOptions != null && taskDescription.JournalOptions.LimitByLastNDays.HasValue && taskDescription.JournalOptions.LimitByLastNDays <= 0))
-                    this.RegisterEventForItem(itemKey, Journaling.EventType.Info, "Завершение", $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}') выполнена за {Math.Round((DateTime.Now - timeStart).TotalSeconds, 3)} сек.");
+                    this.RegisterEventForItem(itemKey, Journaling.EventType.Info, "Завершение", $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}') выполнена за {Math.Round((DateTime.Now - timeStart).TotalSeconds, 3)} сек. [{executionContextInfo}]");
 
                 return TaskExecuted.Executed;
+            }
+            catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested && ex.CancellationToken == cancellationToken)
+            {
+                if (executionStarted)
+                    InvokeAfterExecute(taskDescription, executionState, TaskExecuted.Canceled, null);
+
+                if (!(taskDescription.JournalOptions != null && taskDescription.JournalOptions.LimitByLastNDays.HasValue && taskDescription.JournalOptions.LimitByLastNDays <= 0))
+                    this.RegisterEvent(Journaling.EventType.Info, "Отмена", $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}') отменена. [{executionContextInfo}]");
+                return TaskExecuted.Canceled;
             }
             catch (Exception ex)
             {
@@ -531,12 +723,36 @@ namespace OnXap.TaskSheduling
                     InvokeAfterExecute(taskDescription, executionState, TaskExecuted.Faulted, ex);
 
                 if (!(taskDescription.JournalOptions != null && taskDescription.JournalOptions.LimitByLastNDays.HasValue && taskDescription.JournalOptions.LimitByLastNDays <= 0))
-                    this.RegisterEvent(Journaling.EventType.Info, "Ошибка выполнения", $"Неожиданная ошибка выполнения задачи '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}').", ex);
+                    this.RegisterEvent(Journaling.EventType.Info, "Ошибка выполнения", $"Неожиданная ошибка выполнения задачи '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}'). [{executionContextInfo}]", ex);
                 return TaskExecuted.Faulted;
             }
-            finally
+        }
+
+        private bool CanExecuteAutomatically(TaskDescription taskDescription)
+        {
+            try
             {
-                _executeFlags.ReleaseLock(taskDescription.UniqueKey);
+                var handler = BeforeAutomaticExecute;
+                if (handler == null) return true;
+
+                var args = new TaskAutomaticExecutionEventArgs(taskDescription);
+                handler(this, args);
+                return !args.Cancel;
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    this.RegisterEvent(
+                        Journaling.EventType.Error,
+                        "Ошибка BeforeAutomaticExecute задачи",
+                        $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}'). [{ExecutionContextInfo}]",
+                        ex);
+                }
+                catch
+                {
+                }
+                return false;
             }
         }
 
@@ -553,7 +769,7 @@ namespace OnXap.TaskSheduling
                     this.RegisterEvent(
                         Journaling.EventType.Error,
                         "Ошибка BeforeExecute задачи",
-                        $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}').",
+                        $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}'). [{ExecutionContextInfo}]",
                         ex);
                 }
                 catch
@@ -576,18 +792,13 @@ namespace OnXap.TaskSheduling
                     this.RegisterEvent(
                         Journaling.EventType.Error,
                         "Ошибка AfterExecute задачи",
-                        $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}').",
+                        $"Задача '{taskDescription.Name}' (№{taskDescription.Id} / '{taskDescription.UniqueKey}'). [{ExecutionContextInfo}]",
                         ex);
                 }
                 catch
                 {
                 }
             }
-        }
-
-        private static void ExecuteTaskStatic(string taskUniqueKey, string scheduleUniqueKey)
-        {
-            _this?.ExecuteTask(taskUniqueKey, scheduleUniqueKey);
         }
 
         /// <summary>
@@ -598,7 +809,16 @@ namespace OnXap.TaskSheduling
         public Task<TaskExecuted> ExecuteTask(TaskDescription taskDescription)
         {
             if (!_taskList.Any(x => x.Value == taskDescription)) throw new InvalidOperationException("Задача не зарегистрирована.");
-            return Task.Factory.StartNew(() => ExecuteTaskInternal(taskDescription));
+            return QueueTask(taskDescription, false);
+        }
+
+        /// <summary>
+        /// Инициирует автоматический запуск задачи вне расписания с учетом <see cref="BeforeAutomaticExecute"/>.
+        /// </summary>
+        internal Task<TaskExecuted> ExecuteTaskAutomatically(TaskDescription taskDescription)
+        {
+            if (!_taskList.Any(x => x.Value == taskDescription)) throw new InvalidOperationException("Задача не зарегистрирована.");
+            return QueueTask(taskDescription, true);
         }
         #endregion
     }

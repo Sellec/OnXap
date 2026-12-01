@@ -23,7 +23,12 @@
         /// <summary>
         /// Задача выключена.
         /// </summary>
-        Disabled
+        Disabled,
+
+        /// <summary>
+        /// Задача отменена при остановке ядра или планировщика.
+        /// </summary>
+        Canceled
 
     }
 }
